@@ -4,7 +4,7 @@ Weather and bike-share demand in Boston, April to June 2026, built as a
 medallion ELT pipeline on the class Floci stack (S3, Glue, Athena and RDS
 emulated locally) with Spark and Apache Iceberg.
 
-> **Status:** Steps 1-4 (plan, source systems, bronze extract, silver cleaning). Steps 5-7 come next.
+> **Status:** Steps 1-5 (plan, source systems, bronze extract, silver cleaning, gold integration). Steps 6-7 come next.
 
 **Dataset pair 1 (Bike share, Boston)** plus a third dataset:
 
@@ -69,12 +69,12 @@ docker compose up --build
 ```
 
 This bootstraps the source systems (Step 2), then the `spark-iceberg`
-container runs the extract (Step 3) and the cleaning (Step 4), then keeps Jupyter Lab up at
+container runs the extract (Step 3), the cleaning (Step 4) and the joins (Step 5), then keeps Jupyter Lab up at
 http://localhost:8888. Watch for `[pipeline] ALL STEPS SUCCEEDED`:
 
 ```bash
 docker logs -f sources          # Step 2, ends with "[sources] done"
-docker logs -f spark-iceberg    # Steps 3-4, ends with "[pipeline] ALL STEPS SUCCEEDED"
+docker logs -f spark-iceberg    # Steps 3-5, ends with "[pipeline] ALL STEPS SUCCEEDED"
 ```
 
 The first run takes about 10 minutes (image build, ~55 MB of downloads,
@@ -98,20 +98,47 @@ reproducible.
 | 2 Source systems | `sources/bootstrap_sources.py`, `sources/schema.sql` | Trips -> **RDS PostgreSQL** (`bluebikes-db`, table `trips`; `load_log` makes reloads skip). GBFS stations -> **MongoDB** `bluebikes.stations` (one document per station). Weather -> **MongoDB** `weather.open_meteo_boston` (one document per monthly response). Baseline counts -> `output/baseline_counts.json` |
 | 3 Bronze | `jobs/extract_to_raw.py` | Postgres `COPY` and MongoDB documents, unchanged, to `s3://bluebikes-lake/raw/<dataset>/<date_loaded>/` as `trips.csv.gz`, `stations.jsonl`, `weather.jsonl` plus `_manifest.json`. Counts are checked against the source and the Step 2 baseline. A same-day rerun replaces that day's folder, so nothing is duplicated. |
 | 4 Silver | `jobs/clean_to_silver.py` | Explicit schemas and types; `rental_uris` and `_feed` flattened; `rental_methods` and the weather arrays exploded into child tables; station codes trimmed, upper-cased, diacritics removed; duplicate `ride_id`s removed (kept in `silver.trip_duplicates`). 6 Iceberg tables in Glue database `silver`. Report -> `output/silver_report.json` |
+| 5 Gold | `jobs/build_gold.py` | Left joins trips -> stations (by code, then by name) -> weather (by date). 4 Iceberg tables in Glue database `gold`. Report -> `output/gold_report.json` |
 
 **Why these source systems:** the trips are flat, tabular CSV rows, so they go
 in a relational database (Postgres). The GBFS feed and the Open-Meteo
 responses are nested JSON, so they are stored as documents in MongoDB.
 
+### Curated tables: what one row means
+
+| Table | One row is | Question |
+|---|---|---|
+| `gold.trips_enriched` | one ride, with both stations' GBFS attributes and its start day's weather | both |
+| `gold.daily_ridership_weather` | one calendar day: trips by rider and bike type, docks in use, weather | BQ1 |
+| `gold.station_daily_flow` | one GBFS station on one day: departures, arrivals, net outflow per dock, weather | BQ2 |
+| `gold.join_audit` | one join side and outcome (matched / unmatched / no station recorded) with counts | Step 5 |
+
+Definitions: a **rainy** day has at least 0.05 in of precipitation between
+7am and 8pm (from the hourly weather); **heavy rain** is 0.25 in or more.
+Temperature bands use the daily high. `net_outflow_per_dock` =
+(departures - arrivals) / capacity; positive means the station empties out.
+
+### Join results (from our full test run)
+
+| Join | Matched | Didn't match | Why we think it failed |
+|---|---:|---:|---|
+| trip start station -> GBFS | 1,261,172 | 55,044 unmatched (37 codes) + 585 with no station | The GBFS feed is a *current* snapshot, so stations that were removed, moved or renumbered since spring aren't in it (top ones: A32046 Canal St at Causeway St, B32000 Newbury St at Hereford St). The 585 are e-bikes picked up away from a dock. |
+| trip end station -> GBFS | 1,259,197 (120 of them by name) | 55,420 unmatched (same 37 codes) + 2,184 with no station | Same reason; e-bikes can also be left away from a dock. |
+| GBFS stations -> trips | 567 | 29 stations with no trips | Probably new stations added after June 2026. |
+| trip date -> weather | 1,316,801 | 0 | Clean date join, all 91 days used. |
+
+Unmatched trips are kept in `gold.trips_enriched` (left joins), but left out of
+the station-level numbers.
+
 ## Looking around
 
 | What | Where |
 |---|---|
-| Jupyter (Spark SQL against Glue: `%%sql SELECT * FROM silver.trips LIMIT 5`) | http://localhost:8888 |
+| Jupyter (Spark SQL against Glue: `%%sql SELECT * FROM gold.station_daily_flow LIMIT 5`) | http://localhost:8888 |
 | Floci console (buckets, Glue) | http://localhost:4566/_floci/ui |
 | MongoDB (Compass or `mongosh`) | `mongodb://localhost:27018` |
 | Raw files | `docker exec spark-iceberg aws s3 ls s3://bluebikes-lake/raw/ --recursive` |
-| Reports (baseline counts, manifests, silver report) | `output/` |
+| Reports (baseline counts, manifests, silver and gold reports) | `output/` |
 
 ## Repository layout
 
@@ -120,7 +147,7 @@ docker-compose.yaml   floci + mongo + sources + spark-iceberg
 sources/              Step 2 bootstrap container
 spark/                spark-iceberg image (+ psycopg, pymongo)
 init/                 buckets and Glue databases
-jobs/                 Steps 3-4 and run_pipeline.sh
+jobs/                 Steps 3-5 and run_pipeline.sh
 output/               reports written by the pipeline (git-ignored)
 data/                 download cache (git-ignored)
 ```
