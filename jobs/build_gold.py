@@ -1,3 +1,4 @@
+"""Step 5: join trips, stations and weather into the gold tables.
 
 Left joins from trips (no ride is lost):
   trip station key  = stations.station_key   (fallback: normalized station name)
