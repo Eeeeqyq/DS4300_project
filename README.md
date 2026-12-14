@@ -25,6 +25,40 @@ emulated locally) with Spark and Apache Iceberg.
    stations need rebalancing?
    *(trips: departures and arrivals · GBFS: capacity, name, location · weather: rainy vs dry)*
 
+## Why Open-Meteo weather as dataset 3?
+
+We picked weather because bike-share demand depends a lot on it, so it
+helps us *explain* why ridership changes instead of just describing it.
+Without it neither question works: Q1 is literally about weather, and Q2
+asks whether rainy days change which stations need rebalancing.
+
+Other reasons:
+
+- **Easy, clean join.** Weather joins to trips on the date
+  (`to_date(started_at) = weather_date`), and both are in Boston local time
+  (we request `timezone=America/New_York`). In our full test run every trip
+  found its day (1,316,801 / 1,316,801) and all 91 days were used.
+- **Free and public.** No API key or sign-up (free for non-commercial use),
+  so graders can rerun everything without making an account.
+- **Good practice for Step 4.** The API returns nested JSON with parallel
+  arrays (daily + hourly), which gave us a real reason to flatten and
+  explode arrays into child tables: `silver.weather_daily` (91 rows) and
+  `silver.weather_hourly` (2,184 rows).
+- **Doesn't spam the source.** Only one request per month (3 total), cached
+  after the first run and never requested again.
+- **Hourly data = better "rainy day" definition.** In Step 5 we count rain
+  during riding hours (7am-8pm) instead of the daily total, so a storm at
+  3am doesn't make the whole day "rainy".
+
+**What else we looked at:** NOAA station data (Logan Airport) needs an API
+token. MBTA stations or Census data would need location matching (distance
+or point-in-polygon), which is a lot harder than joining on a date.
+
+**Limitations:** it's a single weather point for all of Boston, so every
+station gets the same weather on a given day. And with only 91 days, some
+combinations (like cold + heavy rain) only happen on 1-2 days, so those
+averages are shaky.
+
 ## Run it
 
 Needs Docker Desktop (about 6 GB of memory) and internet access on the first
