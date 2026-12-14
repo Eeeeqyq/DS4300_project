@@ -1,5 +1,5 @@
 #!/bin/sh
-# Step 3 (Steps 4-7 to come). Runs on `docker compose up`; rerun with:
+# Steps 3-4 (Steps 5-7 to come). Runs on `docker compose up`; rerun with:
 #   docker exec spark-iceberg sh /home/iceberg/jobs/run_pipeline.sh
 set -eu
 export TZ=UTC PYTHONDONTWRITEBYTECODE=1
@@ -24,3 +24,4 @@ step() {
 }
 
 step "Step 3: extract sources to S3 raw (bronze)" python3 "$JOBS/extract_to_raw.py"
+step "Step 4: clean raw into silver Iceberg tables" spark-submit "$JOBS/clean_to_silver.py"
