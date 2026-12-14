@@ -1,0 +1,12 @@
+# Same pins as the class image (intro-DE-floci), plus the two source-system
+# clients the extract step needs.
+# Bundles the full Spark 3.5 runtime; the Dockerfile points SPARK_HOME at it.
+pyspark==3.5.2
+jupyterlab==4.2.5
+# rest-sigv4 extra supplies the SigV4 signer for the Glue REST catalog.
+pyiceberg[pyarrow,duckdb,pandas,rest-sigv4]==0.12.0
+# Python SDK for the emulated AWS APIs (S3, RDS, Glue, Athena).
+boto3==1.35.36
+# Source-system clients used by jobs/extract_to_raw.py and jobs/trace_records.py
+psycopg[binary]==3.2.3
+pymongo==4.10.1

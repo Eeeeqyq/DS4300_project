@@ -1,0 +1,26 @@
+#!/bin/sh
+# Step 3 (Steps 4-7 to come). Runs on `docker compose up`; rerun with:
+#   docker exec spark-iceberg sh /home/iceberg/jobs/run_pipeline.sh
+set -eu
+export TZ=UTC PYTHONDONTWRITEBYTECODE=1
+JOBS=/home/iceberg/jobs
+OUT=/home/iceberg/output
+mkdir -p "$OUT" /tmp/pipeline && cd /tmp/pipeline
+
+finish() {
+  rc=$?
+  if [ "$rc" -eq 0 ]; then msg="ALL STEPS SUCCEEDED"; else msg="FAILED (exit $rc) - see the log above"; fi
+  echo "[pipeline] $msg"
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $msg" > "$OUT/pipeline_status.txt"
+}
+trap finish EXIT
+
+step() {
+  name="$1"; shift
+  echo "[pipeline] ===== $name"
+  t0=$(date +%s)
+  "$@"
+  echo "[pipeline] ===== $name: done in $(( $(date +%s) - t0 ))s"
+}
+
+step "Step 3: extract sources to S3 raw (bronze)" python3 "$JOBS/extract_to_raw.py"

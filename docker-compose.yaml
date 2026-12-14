@@ -1,0 +1,100 @@
+# DS 4300 Project 2: Bluebikes ELT pipeline.  `docker compose up --build` runs everything:
+#   floci          AWS emulator (S3, Glue, Athena, RDS)
+#   mongo          document store for the JSON sources
+#   sources        Step 2: download data, load Postgres + MongoDB, record baseline counts
+#   spark-iceberg  Steps 3-7, then Jupyter on :8888
+# Reports go to ./output. Every step is idempotent.
+services:
+  floci:
+    # pinned nightly from the class repo (needed for Glue's Iceberg REST endpoint)
+    image: floci/floci:nightly-11152026
+    container_name: floci
+    networks:
+      lakehouse_net:
+    ports:
+      - 4566:4566   # all AWS service APIs
+    environment:
+      - FLOCI_STORAGE_MODE=hybrid
+      - FLOCI_SERVICES_UI_ENABLED=true
+      - FLOCI_DEFAULT_ACCOUNT_ID=000000000000
+      - AWS_DEFAULT_REGION=us-east-1
+    volumes:
+      # Floci runs RDS, Athena and the console as sidecar containers
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  mongo:
+    image: mongo:7.0
+    container_name: mongo
+    networks:
+      lakehouse_net:
+    ports:
+      - 27018:27017   # avoids clashing with a local MongoDB
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Step 2 (one-shot)
+  sources:
+    build: sources/
+    container_name: sources
+    init: true
+    networks:
+      lakehouse_net:
+    depends_on:
+      floci:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    volumes:
+      - ./data:/data          # download cache
+      - ./output:/output
+    environment:
+      - AWS_ACCESS_KEY_ID=000000000000
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_REGION=us-east-1
+      - AWS_DEFAULT_REGION=us-east-1
+      - AWS_ENDPOINT_URL=http://floci:4566
+      - MONGO_URI=mongodb://mongo:27017
+
+  # Steps 3-7, then Jupyter
+  spark-iceberg:
+    container_name: spark-iceberg
+    build: spark/
+    networks:
+      lakehouse_net:
+    depends_on:
+      floci:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      sources:
+        condition: service_completed_successfully
+    volumes:
+      - ./notebooks:/home/iceberg/notebooks
+      - ./init:/opt/init:ro
+      - ./jobs:/home/iceberg/jobs:ro
+      - ./sql:/home/iceberg/sql:ro
+      - ./output:/home/iceberg/output
+    # Jupyter starts even if the pipeline fails, so failures can be inspected.
+    command: ["sh", "-c", "sh /opt/init/01-bootstrap-lake.sh && sh /home/iceberg/jobs/run_pipeline.sh; exec /bin/notebook"]
+    environment:
+      - AWS_ACCESS_KEY_ID=000000000000
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_REGION=us-east-1
+      - AWS_DEFAULT_REGION=us-east-1
+      - AWS_ENDPOINT_URL=http://floci:4566
+      - AWS_PAGER=
+      - MONGO_URI=mongodb://mongo:27017
+    ports:
+      - 8888:8888    # Jupyter
+      - 4040:4040    # Spark driver UI
+
+networks:
+  lakehouse_net:
+
+volumes:
+  mongo_data:
