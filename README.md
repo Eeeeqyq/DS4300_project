@@ -4,7 +4,7 @@ Weather and bike-share demand in Boston, April to June 2026, built as a
 medallion ELT pipeline on the class Floci stack (S3, Glue, Athena and RDS
 emulated locally) with Spark and Apache Iceberg.
 
-> **Status:** Steps 1-5 (plan, source systems, bronze extract, silver cleaning, gold integration). Steps 6-7 come next.
+> **Status:** Steps 1-6 (plan, source systems, bronze extract, silver cleaning, gold integration, validation). Step 7 (Athena) comes next.
 
 **Dataset pair 1 (Bike share, Boston)** plus a third dataset:
 
@@ -69,12 +69,12 @@ docker compose up --build
 ```
 
 This bootstraps the source systems (Step 2), then the `spark-iceberg`
-container runs the extract (Step 3), the cleaning (Step 4) and the joins (Step 5), then keeps Jupyter Lab up at
+container runs the extract (Step 3), the cleaning (Step 4), the joins (Step 5) and the validation (Step 6), then keeps Jupyter Lab up at
 http://localhost:8888. Watch for `[pipeline] ALL STEPS SUCCEEDED`:
 
 ```bash
 docker logs -f sources          # Step 2, ends with "[sources] done"
-docker logs -f spark-iceberg    # Steps 3-5, ends with "[pipeline] ALL STEPS SUCCEEDED"
+docker logs -f spark-iceberg    # Steps 3-6, ends with "[pipeline] ALL STEPS SUCCEEDED"
 ```
 
 The first run takes about 10 minutes (image build, ~55 MB of downloads,
@@ -99,6 +99,7 @@ reproducible.
 | 3 Bronze | `jobs/extract_to_raw.py` | Postgres `COPY` and MongoDB documents, unchanged, to `s3://bluebikes-lake/raw/<dataset>/<date_loaded>/` as `trips.csv.gz`, `stations.jsonl`, `weather.jsonl` plus `_manifest.json`. Counts are checked against the source and the Step 2 baseline. A same-day rerun replaces that day's folder, so nothing is duplicated. |
 | 4 Silver | `jobs/clean_to_silver.py` | Explicit schemas and types; `rental_uris` and `_feed` flattened; `rental_methods` and the weather arrays exploded into child tables; station codes trimmed, upper-cased, diacritics removed; duplicate `ride_id`s removed (kept in `silver.trip_duplicates`). 6 Iceberg tables in Glue database `silver`. Report -> `output/silver_report.json` |
 | 5 Gold | `jobs/build_gold.py` | Left joins trips -> stations (by code, then by name) -> weather (by date). 4 Iceberg tables in Glue database `gold`. Report -> `output/gold_report.json` |
+| 6 Validation | `jobs/validate.py`, `jobs/trace_records.py` | Raw -> clean -> curated row counts, null and uniqueness checks on join keys, and a trace of three rides through every layer. Fails the pipeline if a hard check fails. `output/validation_report.md`, `output/record_traces.md` |
 
 **Why these source systems:** the trips are flat, tabular CSV rows, so they go
 in a relational database (Postgres). The GBFS feed and the Open-Meteo
@@ -130,6 +131,40 @@ Temperature bands use the daily high. `net_outflow_per_dock` =
 Unmatched trips are kept in `gold.trips_enriched` (left joins), but left out of
 the station-level numbers.
 
+### Validation (from our full test run)
+
+All 27 checks passed (`output/validation_report.md`).
+
+**Row counts, raw -> clean -> curated:**
+
+| Dataset | Raw | Clean | Why they differ |
+|---|---:|---:|---|
+| Trips | 1,316,882 | 1,316,801 | 81 duplicate `ride_id` rows removed (rides crossing Apr 30 -> May 1 appear in both monthly files) |
+| GBFS stations | 596 | 596 | no change; child table `station_rental_methods` has 1,192 rows |
+| Weather | 3 documents | 91 days / 2,184 hours | each monthly document is exploded into days and hours |
+
+| Curated table | Rows | Check |
+|---|---:|---|
+| `gold.trips_enriched` | 1,316,801 | same as `silver.trips`, so the left joins didn't duplicate any rows |
+| `gold.daily_ridership_weather` | 91 | one per day; total trips add up to 1,316,801 |
+| `gold.station_daily_flow` | 49,661 | departures add up to the 1,261,172 trips that start at a known station |
+
+**Join keys:** no nulls in `ride_id`, `ride_date` or `(station_key, ride_date)`,
+and they are unique where they should be (one row per ride, per day, per
+station-day). Every day has weather and every station-day has a capacity.
+The 585 trips with no start station are expected (dockless e-bikes) and
+are reported but not treated as errors.
+
+**Record traces** (`output/record_traces.md`): three rides followed by hand
+from Postgres -> S3 raw -> `silver.trips` -> `gold.trips_enriched` -> the
+daily and station aggregates they are counted in:
+
+1. a station code with a trailing space in the source that normalization fixes
+2. a trip whose end station had no code and was matched by station name
+3. a casual classic-bike trip on a rainy day, matched by code at both ends
+
+Each trace shows the SQL to re-check it by hand.
+
 ## Looking around
 
 | What | Where |
@@ -138,7 +173,7 @@ the station-level numbers.
 | Floci console (buckets, Glue) | http://localhost:4566/_floci/ui |
 | MongoDB (Compass or `mongosh`) | `mongodb://localhost:27018` |
 | Raw files | `docker exec spark-iceberg aws s3 ls s3://bluebikes-lake/raw/ --recursive` |
-| Reports (baseline counts, manifests, silver and gold reports) | `output/` |
+| Reports (counts, manifests, silver/gold reports, validation, traces) | `output/` |
 
 ## Repository layout
 
@@ -147,7 +182,7 @@ docker-compose.yaml   floci + mongo + sources + spark-iceberg
 sources/              Step 2 bootstrap container
 spark/                spark-iceberg image (+ psycopg, pymongo)
 init/                 buckets and Glue databases
-jobs/                 Steps 3-5 and run_pipeline.sh
+jobs/                 Steps 3-6 and run_pipeline.sh
 output/               reports written by the pipeline (git-ignored)
 data/                 download cache (git-ignored)
 ```
